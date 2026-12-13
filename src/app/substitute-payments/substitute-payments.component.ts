@@ -3,11 +3,13 @@ import { Component, TemplateRef, ViewChild, effect, inject } from '@angular/core
 import { toSignal } from '@angular/core/rxjs-interop'
 import { FormControl, FormGroup, ReactiveFormsModule } from '@angular/forms'
 import { MatButtonModule } from '@angular/material/button'
+import { MatButtonToggleModule } from '@angular/material/button-toggle'
 import { MatDialog, MatDialogModule } from '@angular/material/dialog'
 import { MatAutocompleteModule } from '@angular/material/autocomplete'
 import { MatFormFieldModule } from '@angular/material/form-field'
 import { MatIconModule } from '@angular/material/icon'
 import { MatInputModule } from '@angular/material/input'
+import { MatPaginatorModule, PageEvent } from '@angular/material/paginator'
 import { LoadingSpinnerComponent } from '../loading-spinner.component'
 import { MatSelectModule } from '@angular/material/select'
 import { MatSlideToggleChange, MatSlideToggleModule } from '@angular/material/slide-toggle'
@@ -21,6 +23,7 @@ import { firstValueFrom } from 'rxjs'
 import { AuthService } from '../auth.service'
 import { nameMatchesQuery } from '../name-search'
 import { PaymentIbanComponent } from '../payment-iban/payment-iban.component'
+import { paginatePayments, PaymentFilter } from '../payment-pagination'
 import { PlayerService } from '../player.service'
 import { sortTableRows, TableSortValue } from '../table-sort'
 import { SubstitutePaymentService } from '../substitute-payment.service'
@@ -32,10 +35,12 @@ import { TrainingService } from '../training.service'
     CurrencyPipe,
     MatAutocompleteModule,
     MatButtonModule,
+    MatButtonToggleModule,
     MatDialogModule,
     MatFormFieldModule,
     MatIconModule,
     MatInputModule,
+    MatPaginatorModule,
     LoadingSpinnerComponent,
     MatSelectModule,
     MatSlideToggleModule,
@@ -58,15 +63,23 @@ import { TrainingService } from '../training.service'
       <p role="alert">{{ error }}</p>
       <button mat-stroked-button type="button" (click)="reloadData()">Try again</button>
     } @else {
+      <div class="payment-filter">
+        <mat-button-toggle-group [value]="paidFilter" (change)="filterPayments($event.value)"
+          aria-label="Filter substitute payments by payment status">
+          <mat-button-toggle value="all">All</mat-button-toggle>
+          <mat-button-toggle value="unpaid">Unpaid</mat-button-toggle>
+          <mat-button-toggle value="paid">Paid</mat-button-toggle>
+        </mat-button-toggle-group>
+      </div>
       <div class="payment-results">
       <div class="table-scroll">
         <table mat-table matSort [matSortActive]="sort.active" [matSortDirection]="sort.direction"
           [matSortDisableClear]="true" (matSortChange)="sortPayments($event)"
-          [dataSource]="rows">
+          [dataSource]="paymentsPage.rows">
           <ng-container matColumnDef="playerName">
             <th mat-header-cell *matHeaderCellDef mat-sort-header>Player</th>
             <td mat-cell *matCellDef="let row">{{ row.playerName }}</td>
-            <td mat-footer-cell *matFooterCellDef>Total</td>
+            <td mat-footer-cell *matFooterCellDef>{{ paidFilter === 'all' ? 'Total' : 'Filtered total' }}</td>
           </ng-container>
           <ng-container matColumnDef="trainingDate">
             <th mat-header-cell *matHeaderCellDef mat-sort-header>Training</th>
@@ -103,13 +116,13 @@ import { TrainingService } from '../training.service'
           </ng-container>
           <tr mat-header-row *matHeaderRowDef="columns"></tr>
           <tr mat-row *matRowDef="let row; columns: columns"></tr>
-          @if (rows.length > 0) {
+          @if (paymentsPage.totalCount > 0) {
             <tr mat-footer-row *matFooterRowDef="columns"></tr>
           }
         </table>
       </div>
       <div class="payment-cards" role="list" aria-label="Substitute payments">
-        @for (row of rows; track row.firestoreId) {
+        @for (row of paymentsPage.rows; track row.firestoreId) {
           <article class="payment-card" role="listitem">
             <div class="payment-card-top">
               <div>
@@ -138,16 +151,21 @@ import { TrainingService } from '../training.service'
           </article>
         }
       </div>
-      @if (rows.length > 0) {
+      @if (paymentsPage.totalCount > 0) {
         <div class="mobile-total">
-          <span>Total</span>
+          <span>{{ paidFilter === 'all' ? 'Total' : 'Filtered total' }}</span>
           <strong>{{ totalAmount | currency:'EUR':'symbol':'1.2-2' }}</strong>
         </div>
       }
       @if (rows.length === 0) {
         <p>No substitute payments recorded this season.</p>
+      } @else if (paymentsPage.totalCount === 0) {
+        <p>No substitute payments match this filter.</p>
       }
       </div>
+      <mat-paginator [length]="paymentsPage.totalCount" [pageIndex]="paymentsPage.pageIndex"
+        [pageSize]="pageSize" [pageSizeOptions]="[10, 25, 50]"
+        (page)="changePage($event)" aria-label="Substitute payments pages" />
 
       <section class="new-payment">
         <h2>Add substitute payment</h2>
@@ -195,6 +213,8 @@ import { TrainingService } from '../training.service'
     </ng-template>
   `,
   styles: `
+    .payment-filter { margin-bottom: 16px; }
+    .payment-filter mat-button-toggle-group { max-width: 100%; }
     .payment-results { container-type: inline-size; }
     .table-scroll { overflow-x: auto; }
     table { width: 100%; min-width: 620px; }
@@ -266,8 +286,11 @@ export class SubstitutePaymentsComponent {
   })
 
   rows: SubstitutePaymentRow[] = []
+  paidFilter: PaymentFilter = 'all'
+  pageSize = 10
+  paymentsPage = paginatePayments<SubstitutePaymentRow>([], 'all', 0, this.pageSize)
   get totalAmount(): number {
-    return this.rows.reduce((cents, payment) => cents + Math.round(payment.amount * 100), 0) / 100
+    return this.paymentsPage.totalAmount
   }
   players: Player[] = []
   trainings: Training[] = []
@@ -311,6 +334,7 @@ export class SubstitutePaymentsComponent {
         this.trainingService.get(),
       ])
       this.rows = sortTableRows(rows, this.sort, this.sortValue)
+      this.updatePage()
       this.players = players
       this.trainings = trainings
       if (!trainings.some(training => training.id === this.form.controls.trainingId.value)) {
@@ -327,6 +351,21 @@ export class SubstitutePaymentsComponent {
   sortPayments(sort: Sort): void {
     this.sort = sort
     this.rows = sortTableRows(this.rows, sort, this.sortValue)
+    this.updatePage(0)
+  }
+
+  filterPayments(filter: PaymentFilter): void {
+    this.paidFilter = filter
+    this.updatePage(0)
+  }
+
+  changePage(event: PageEvent): void {
+    this.pageSize = event.pageSize
+    this.updatePage(event.pageIndex)
+  }
+
+  private updatePage(pageIndex = this.paymentsPage.pageIndex): void {
+    this.paymentsPage = paginatePayments(this.rows, this.paidFilter, pageIndex, this.pageSize)
   }
 
   private sortValue(row: SubstitutePaymentRow, column: string): TableSortValue {
@@ -370,6 +409,7 @@ export class SubstitutePaymentsComponent {
     this.snackBar.open('Substitute payment added.', 'Close', { duration: 3000 })
     try {
       await this.reloadData()
+      this.updatePage(0)
     } finally {
       this.creating = false
     }
@@ -393,6 +433,7 @@ export class SubstitutePaymentsComponent {
     } finally {
       this.savingPaymentId = null
       this.rows = sortTableRows(this.rows, this.sort, this.sortValue)
+      this.updatePage()
     }
   }
 
@@ -412,6 +453,7 @@ export class SubstitutePaymentsComponent {
     try {
       await this.paymentService.delete(row.firestoreId)
       this.rows = this.rows.filter(payment => payment.firestoreId !== row.firestoreId)
+      this.updatePage()
       this.snackBar.open('Substitute payment deleted.', 'Close', { duration: 3000 })
     } catch (error) {
       console.error('Could not delete substitute payment', error)

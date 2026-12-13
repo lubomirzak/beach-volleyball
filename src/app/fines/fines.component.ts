@@ -4,10 +4,12 @@ import { toSignal } from '@angular/core/rxjs-interop'
 import { FormControl, FormGroup, ReactiveFormsModule } from '@angular/forms'
 import { MatAutocompleteModule } from '@angular/material/autocomplete'
 import { MatButtonModule } from '@angular/material/button'
+import { MatButtonToggleModule } from '@angular/material/button-toggle'
 import { MatDialog, MatDialogModule } from '@angular/material/dialog'
 import { MatFormFieldModule } from '@angular/material/form-field'
 import { MatIconModule } from '@angular/material/icon'
 import { MatInputModule } from '@angular/material/input'
+import { MatPaginatorModule, PageEvent } from '@angular/material/paginator'
 import { LoadingSpinnerComponent } from '../loading-spinner.component'
 import { MatSelectModule } from '@angular/material/select'
 import { MatSlideToggleChange, MatSlideToggleModule } from '@angular/material/slide-toggle'
@@ -23,6 +25,7 @@ import { AuthService } from '../auth.service'
 import { FineService } from '../fine.service'
 import { nameMatchesQuery } from '../name-search'
 import { PaymentIbanComponent } from '../payment-iban/payment-iban.component'
+import { paginatePayments, PaymentFilter } from '../payment-pagination'
 import { PlayerService } from '../player.service'
 import { sortTableRows, TableSortValue } from '../table-sort'
 import { TrainingService } from '../training.service'
@@ -33,10 +36,12 @@ import { TrainingService } from '../training.service'
     CurrencyPipe,
     MatAutocompleteModule,
     MatButtonModule,
+    MatButtonToggleModule,
     MatDialogModule,
     MatFormFieldModule,
     MatIconModule,
     MatInputModule,
+    MatPaginatorModule,
     LoadingSpinnerComponent,
     MatSelectModule,
     MatSlideToggleModule,
@@ -55,10 +60,18 @@ import { TrainingService } from '../training.service'
       <p role="alert">{{ error }}</p>
       <button mat-stroked-button type="button" (click)="reloadData()">Try again</button>
     } @else {
+      <div class="payment-filter">
+        <mat-button-toggle-group [value]="paidFilter" (change)="filterFines($event.value)"
+          aria-label="Filter fines by payment status">
+          <mat-button-toggle value="all">All</mat-button-toggle>
+          <mat-button-toggle value="unpaid">Unpaid</mat-button-toggle>
+          <mat-button-toggle value="paid">Paid</mat-button-toggle>
+        </mat-button-toggle-group>
+      </div>
       <div class="payment-results">
       <div class="table-scroll">
         <table mat-table matSort [matSortActive]="fineSort.active" [matSortDirection]="fineSort.direction"
-          [matSortDisableClear]="true" (matSortChange)="sortFines($event)" [dataSource]="finesData$">
+          [matSortDisableClear]="true" (matSortChange)="sortFines($event)" [dataSource]="finesPage.rows">
           <ng-container matColumnDef="trainingDate">
             <th mat-header-cell *matHeaderCellDef mat-sort-header>Training</th>
             <td mat-cell *matCellDef="let row">
@@ -66,7 +79,7 @@ import { TrainingService } from '../training.service'
                 {{ row.date.toDateString() }}
               </a>
             </td>
-            <td mat-footer-cell *matFooterCellDef>Total</td>
+            <td mat-footer-cell *matFooterCellDef>{{ paidFilter === 'all' ? 'Total' : 'Filtered total' }}</td>
           </ng-container>
           <ng-container matColumnDef="playerName">
             <th mat-header-cell *matHeaderCellDef mat-sort-header>Player</th>
@@ -105,13 +118,13 @@ import { TrainingService } from '../training.service'
           </ng-container>
           <tr mat-header-row *matHeaderRowDef="isAdmin() ? adminColumns : columns"></tr>
           <tr mat-row *matRowDef="let row; columns: isAdmin() ? adminColumns : columns"></tr>
-          @if (finesData$.length > 0) {
+          @if (finesPage.totalCount > 0) {
             <tr mat-footer-row *matFooterRowDef="isAdmin() ? adminColumns : columns"></tr>
           }
         </table>
       </div>
       <div class="payment-cards" role="list" aria-label="Fines">
-        @for (row of finesData$; track row.firestoreId) {
+        @for (row of finesPage.rows; track row.firestoreId) {
           <article class="payment-card" role="listitem">
             <div class="payment-card-top">
               <div>
@@ -148,16 +161,21 @@ import { TrainingService } from '../training.service'
           </article>
         }
       </div>
-      @if (finesData$.length > 0) {
+      @if (finesPage.totalCount > 0) {
         <div class="mobile-total">
-          <span>Total</span>
+          <span>{{ paidFilter === 'all' ? 'Total' : 'Filtered total' }}</span>
           <strong>{{ totalAmount | currency:'EUR':'symbol':'1.2-2' }}</strong>
         </div>
       }
       @if (finesData$.length === 0) {
         <p>No fines recorded this season.</p>
+      } @else if (finesPage.totalCount === 0) {
+        <p>No fines match this filter.</p>
       }
       </div>
+      <mat-paginator [length]="finesPage.totalCount" [pageIndex]="finesPage.pageIndex"
+        [pageSize]="pageSize" [pageSizeOptions]="[10, 25, 50]"
+        (page)="changePage($event)" aria-label="Fines pages" />
 
       @if (isAdmin()) {
         <section class="new-payment">
@@ -206,6 +224,8 @@ import { TrainingService } from '../training.service'
     </ng-template>
   `,
   styles: `
+    .payment-filter { margin-bottom: 16px; }
+    .payment-filter mat-button-toggle-group { max-width: 100%; }
     .payment-results { container-type: inline-size; }
     .table-scroll { overflow-x: auto; }
     table { width: 100%; min-width: 620px; }
@@ -278,8 +298,11 @@ export class FinesComponent {
   })
 
   finesData$: FineDetails[] = []
+  paidFilter: PaymentFilter = 'all'
+  pageSize = 10
+  finesPage = paginatePayments<FineDetails>([], 'all', 0, this.pageSize)
   get totalAmount(): number {
-    return this.finesData$.reduce((cents, fine) => cents + Math.round(fine.amount * 100), 0) / 100
+    return this.finesPage.totalAmount
   }
   playersData$: Player[] = []
   trainingsData$: Training[] = []
@@ -310,6 +333,21 @@ export class FinesComponent {
   sortFines(sort: Sort): void {
     this.fineSort = sort
     this.finesData$ = sortTableRows(this.finesData$, sort, this.fineSortValue)
+    this.updatePage(0)
+  }
+
+  filterFines(filter: PaymentFilter): void {
+    this.paidFilter = filter
+    this.updatePage(0)
+  }
+
+  changePage(event: PageEvent): void {
+    this.pageSize = event.pageSize
+    this.updatePage(event.pageIndex)
+  }
+
+  private updatePage(pageIndex = this.finesPage.pageIndex): void {
+    this.finesPage = paginatePayments(this.finesData$, this.paidFilter, pageIndex, this.pageSize)
   }
 
   private fineSortValue(row: FineDetails, column: string): TableSortValue {
@@ -331,6 +369,7 @@ export class FinesComponent {
         this.trainingService.get(),
       ])
       this.finesData$ = sortTableRows(fines, this.fineSort, this.fineSortValue)
+      this.updatePage()
       this.playersData$ = players
       this.trainingsData$ = trainings
       if (!trainings.some(training => training.id === this.form.controls.trainingId.value)) {
@@ -368,6 +407,7 @@ export class FinesComponent {
       this.form.reset({ playerId: '', trainingId: '', amount: null })
       this.snackBar.open('Fine added.', 'Close', { duration: 3000 })
       await this.reloadData()
+      this.updatePage(0)
     } finally {
       this.creating = false
     }
@@ -391,6 +431,7 @@ export class FinesComponent {
     } finally {
       this.savingFineId = null
       this.finesData$ = sortTableRows(this.finesData$, this.fineSort, this.fineSortValue)
+      this.updatePage()
     }
   }
 
@@ -410,6 +451,7 @@ export class FinesComponent {
     try {
       await this.fineService.delete(row.firestoreId)
       this.finesData$ = this.finesData$.filter(fine => fine.firestoreId !== row.firestoreId)
+      this.updatePage()
       this.snackBar.open('Fine deleted.', 'Close', { duration: 3000 })
     } catch (error) {
       console.error('Could not delete fine', error)
